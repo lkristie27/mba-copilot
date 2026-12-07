@@ -743,6 +743,138 @@ def build_messages(
     return messages
 
 
+# =============================================================================
+# Study tools: exam prep and deadline tracker
+# =============================================================================
+
+EXAM_PREP_INSTRUCTIONS = """Task: exam prep for "{topic}".
+Using only the excerpts, write a study sheet in four parts:
+1. **What to know:** the 5 to 8 concepts, frameworks or formulas most likely to be examined,
+   one line each, with (Source: filename).
+2. **Practice test:** 6 numbered questions: 3 multiple choice (options A to D), 2 short
+   answer, and 1 applied question (a mini case or a calculation). Do not show the answers
+   here.
+3. **Answer key:** for each question, the answer, a 1 to 2 sentence explanation, and
+   (Source: filename). For the calculation, show the inputs and each step.
+4. **Weak spots:** topics the excerpts mention but cover too thinly to study from, so the
+   student knows to go back to the original slides or readings.
+Never invent definitions, formulas or numbers that are not in the excerpts. If the excerpts
+don't cover "{topic}" well enough for a full test, write fewer questions and say so."""
+
+DEADLINE_INSTRUCTIONS = """Task: build a deadline and deliverables tracker{scope}.
+Using only the excerpts, list every graded deliverable you can find (assignments, quizzes,
+surveys, projects, presentations, exams, participation). Answer with a markdown table with
+exactly these columns:
+| Course | Deliverable | Due | Points / weight | Source |
+Rules:
+- Copy dates and points exactly as written. Never infer or calculate a date. If a document
+  gives no date, write "Not stated" in the Due column. Do the same for points.
+- One row per deliverable. Sort dated rows by date, then put undated rows last.
+- Source is the filename the row came from.
+After the table, add a short "Check these" list: conflicting dates or points between
+documents, and deliverables whose date is only relative (for example "before Session 2").
+Remind the student that the course page or Canvas is the final word on dates.
+Finally, for the calendar export, end with a fenced code block marked json holding a list
+with one object per row that has a calendar date written in the documents:
+{{"course": "...", "deliverable": "...", "date": "YYYY-MM-DD", "time": "HH:MM" or null,
+"source": "filename"}}. Use 24-hour time, and null when no time is written. Take the year
+from the document (for example a "Fall 2026" syllabus); if the year is unclear, leave the
+row out. Leave out rows whose date is "Not stated" or only relative. If there are none,
+write an empty list."""
+
+# Searches run for the tracker: deadlines are spread across syllabi, slides and handouts.
+DEADLINE_QUERIES = [
+    "assignment due date deadline submission",
+    "grading points weight percentage of final grade",
+    "course schedule sessions exam presentation project dates",
+    "quiz survey participation attendance points",
+]
+
+MODE_TOP_K = {"exam_prep": 16, "deadlines": 24}
+
+
+def mode_instructions(mode: str, topic: str) -> str:
+    """The task text a study-tool mode adds to the question's turn ("" for a plain chat)."""
+    if mode == "exam_prep":
+        return EXAM_PREP_INSTRUCTIONS.format(topic=topic)
+    if mode == "deadlines":
+        scope = f' for "{topic}"' if topic else " across the documents searched"
+        return DEADLINE_INSTRUCTIONS.format(scope=scope)
+    return ""
+
+
+def mode_queries(mode: str, topic: str) -> list[str]:
+    """The retrieval searches for a mode: the question itself for a chat, several for tools."""
+    if mode == "exam_prep":
+        return [
+            f"{topic} key concepts frameworks definitions",
+            f"{topic} formulas calculations worked examples",
+            f"{topic} summary takeaways review",
+        ]
+    if mode == "deadlines":
+        return [f"{topic} {q}".strip() for q in DEADLINE_QUERIES]
+    return [topic]
+
+
+def merge_results(result_lists: list[list[dict[str, Any]]]) -> list[dict[str, Any]]:
+    """Several searches' passages as one list: each passage once, at its best score."""
+    best: dict[str, dict[str, Any]] = {}
+    for results in result_lists:
+        for r in results:
+            key = r.get("id") or f"{r.get('document_id')}:{r.get('text', '')[:80]}"
+            if key not in best or r.get("score", 0.0) > best[key].get("score", 0.0):
+                best[key] = r
+    return sorted(best.values(), key=lambda r: r.get("score", 0.0), reverse=True)
+
+
+_JSON_BLOCK = re.compile(r"```json\s*(.*?)```", re.DOTALL | re.IGNORECASE)
+_DATE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+_TIME = re.compile(r"^\d{2}:\d{2}$")
+
+
+def split_events(answer: str) -> tuple[str, list[dict[str, Any]]]:
+    """The tracker's answer without its json block, and the valid calendar events in it.
+
+    Rows with a malformed or impossible date are dropped, and a bad time becomes all-day,
+    so a slip in the model's output can't put a wrong date in the student's calendar.
+    """
+    match = _JSON_BLOCK.search(answer)
+    if not match:
+        return answer, []
+    text = (answer[: match.start()] + answer[match.end() :]).strip()
+    try:
+        rows = json.loads(match.group(1))
+    except json.JSONDecodeError:
+        return text, []
+    events: list[dict[str, Any]] = []
+    for row in rows if isinstance(rows, list) else []:
+        if not isinstance(row, dict):
+            continue
+        date = str(row.get("date") or "")
+        if not _DATE.match(date):
+            continue
+        try:
+            datetime.strptime(date, "%Y-%m-%d")
+        except ValueError:
+            continue
+        time_value = row.get("time")
+        time_str = str(time_value) if time_value else ""
+        if time_str and (
+            not _TIME.match(time_str) or int(time_str[:2]) > 23 or int(time_str[3:]) > 59
+        ):
+            time_str = ""
+        events.append(
+            {
+                "course": str(row.get("course") or "").strip(),
+                "deliverable": str(row.get("deliverable") or "Deadline").strip(),
+                "date": date,
+                "time": time_str or None,
+                "source": str(row.get("source") or "").strip(),
+            }
+        )
+    return text, events
+
+
 def generate_answer(
     question: str,
     excerpts: list[dict[str, Any]],
@@ -751,6 +883,7 @@ def generate_answer(
     system_prompt: str | None = None,
     weak_matches: bool = False,
     nothing_selected: bool = False,
+    max_tokens: int = 1000,
 ) -> str:
     """Answer one question from these excerpts with the chat model."""
     messages = build_messages(
@@ -765,7 +898,7 @@ def generate_answer(
         model=chat_model or config.CHAT_MODEL,
         messages=cast("list[ChatCompletionMessageParam]", messages),
         temperature=0.3,  # Low: answers should stay close to the documents.
-        max_tokens=1000,
+        max_tokens=max_tokens,
     )
     return response.choices[0].message.content or ""
 
@@ -791,6 +924,9 @@ class ChatRequest(BaseModel):
     history: list[dict[str, Any]] | None = None
     settings: ChatSettings | None = None
     document_ids: list[str] | None = None
+    # "chat" (default), "exam_prep" (message = course, session or topic) or "deadlines"
+    # (message = optional course or topic to focus on).
+    mode: str = "chat"
 
 
 class ChatResponse(BaseModel):
@@ -799,6 +935,7 @@ class ChatResponse(BaseModel):
     answer: str
     sources: list[dict[str, Any]]
     weak_matches: bool = False  # No passage reached the minimum relevance: closest ones sent
+    events: list[dict[str, Any]] = []  # Deadline tracker: dated rows for the calendar export
 
 
 class DocumentMove(BaseModel):
@@ -828,29 +965,58 @@ async def chat(request: ChatRequest) -> ChatResponse:
         # An empty selection means the student unticked every document (a missing one means
         # all of them), so skip retrieval entirely, and tell the model it was their choice.
         nothing_selected = request.document_ids == []
+        mode = request.mode if request.mode in ("exam_prep", "deadlines") else "chat"
+        topic = request.message.strip()
         similar: list[dict[str, Any]] = []
         if not nothing_selected:
-            query_embedding = generate_embedding(request.message)
+            if mode == "chat":
+                query_embedding = generate_embedding(request.message)
+                # Retrieve more candidates than we'll use
+                similar = query_similar(
+                    query_embedding,
+                    top_k=config.RETRIEVAL_TOP_K,
+                    document_ids=request.document_ids,
+                )
+            else:
+                # A study tool runs several searches and reads more passages than a chat.
+                similar = merge_results(
+                    [
+                        query_similar(
+                            generate_embedding(q),
+                            top_k=config.RETRIEVAL_TOP_K,
+                            document_ids=request.document_ids,
+                        )
+                        for q in mode_queries(mode, topic)
+                    ]
+                )
 
-            # Retrieve more candidates than we'll use
-            similar = query_similar(
-                query_embedding,
-                top_k=config.RETRIEVAL_TOP_K,
-                document_ids=request.document_ids,
+        if mode == "chat":
+            context_chunks, weak = pick_excerpts(
+                similar, top_k=settings.top_k, min_score=settings.min_score
             )
+        else:
+            # Tools need breadth: more passages, and a lower bar (dates sit in short lines,
+            # which score lower than prose). With no passage above the bar, the closest go,
+            # flagged as weak, like a chat.
+            floor = min(settings.min_score, 0.2)
+            relevant = [c for c in similar if float(c.get("score", 0.0)) >= floor]
+            weak = not relevant and bool(similar)
+            context_chunks = (relevant or similar)[: MODE_TOP_K[mode]]
 
-        context_chunks, weak = pick_excerpts(
-            similar, top_k=settings.top_k, min_score=settings.min_score
-        )
+        question = request.message
+        if mode != "chat":
+            question = mode_instructions(mode, topic)
 
         answer = generate_answer(
-            request.message,
+            question,
             excerpts=context_chunks,
-            history=request.history,
+            # A tool's output stands on its own: earlier turns would only blur the task.
+            history=request.history if mode == "chat" else None,
             chat_model=settings.chat_model,
             system_prompt=settings.system_prompt,
             weak_matches=weak,
             nothing_selected=nothing_selected,
+            max_tokens=1000 if mode == "chat" else 2500,
         )
 
         # Return sources from context_chunks (what was actually used)
@@ -865,7 +1031,11 @@ async def chat(request: ChatRequest) -> ChatResponse:
             for c in context_chunks
         ]
 
-        return ChatResponse(answer=answer, sources=sources, weak_matches=weak)
+        events: list[dict[str, Any]] = []
+        if mode == "deadlines":
+            answer, events = split_events(answer)
+
+        return ChatResponse(answer=answer, sources=sources, weak_matches=weak, events=events)
 
     except HTTPException:
         raise

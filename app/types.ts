@@ -1,3 +1,5 @@
+import type { CalendarEvent } from '../lib/calendar';
+
 // Types for MBA Copilot
 
 export interface Message {
@@ -5,6 +7,7 @@ export interface Message {
   content: string;
   sources?: Source[];
   weakMatches?: boolean; // No passage reached the minimum relevance: sources are the closest ones
+  events?: CalendarEvent[]; // Deadline tracker: dated rows the student can add to a calendar
 }
 
 export interface Source {
@@ -21,8 +24,12 @@ export interface Document {
   uploaded_at: string;
 }
 
+/** "chat" answers a question; the others are study tools (see the backend's mode_queries). */
+export type ChatMode = 'chat' | 'exam_prep' | 'deadlines';
+
 export interface ChatRequest {
   message: string;
+  mode?: ChatMode;
   history?: { role: string; content: string }[];
   settings?: ChatSettings;
   document_ids?: string[]; // Filter to specific documents
@@ -32,6 +39,7 @@ export interface ChatResponse {
   answer: string;
   sources: Source[];
   weak_matches?: boolean;
+  events?: CalendarEvent[];
 }
 
 export interface UploadResponse {

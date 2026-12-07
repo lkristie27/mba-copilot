@@ -6,6 +6,9 @@ import {
   FileText,
   FolderUp,
   Menu,
+  CalendarDays,
+  CalendarPlus,
+  GraduationCap,
   MessageSquarePlus,
   Send,
   Settings,
@@ -16,12 +19,15 @@ import {
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useDropzone, type DropEvent } from 'react-dropzone';
 import ReactMarkdown from 'react-markdown';
+import { buildIcs, type CalendarEvent } from '../lib/calendar';
+import { splitTables } from '../lib/markdown-tables';
 import DocumentTree from './components/DocumentTree';
 import PasswordGate from './components/PasswordGate';
 import SetupDiagnostics from './components/SetupDiagnostics';
 import SettingsModal, { loadSettings } from './components/SettingsModal';
 import type {
   ChatResponse,
+  ChatMode,
   ChatSettings,
   DiagnosticsResult,
   Document,
@@ -249,17 +255,52 @@ export default function Home() {
     }
   }, [error]);
 
+  // The deadline tracker's dated rows as an .ics file: opening it on a phone adds them to
+  // the calendar, whose reminders then notify the student.
+  const downloadCalendar = (events: CalendarEvent[]) => {
+    const blob = new Blob([buildIcs(events)], { type: 'text/calendar;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = 'mba-copilot-deadlines.ics';
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  };
+
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!input.trim() || isLoading) return;
+    await sendMessage('chat');
+  };
+
+  // Study tools. Exam prep needs a course, session or topic in the box; the deadline
+  // tracker reads the box as an optional course or topic to focus on.
+  const runTool = async (mode: ChatMode) => {
+    if (isLoading) return;
+    if (mode === 'exam_prep' && !input.trim()) {
+      setError('Type a course, session or topic in the box first, then click Exam prep.');
+      return;
+    }
+    await sendMessage(mode);
+  };
+
+  const sendMessage = async (mode: ChatMode) => {
     // undefined searches every document, [] none, and null means the document list
     // hasn't loaded, so the ticks can't be honoured yet (see lib/selection.ts).
     const scope = retrievalScope(selectedDocIds, documents.map((d) => d.id), documentsLoaded);
     if (scope === null) return;
 
     const userMessage = input.trim();
+    const shown =
+      mode === 'exam_prep'
+        ? `**Exam prep:** ${userMessage}`
+        : mode === 'deadlines'
+          ? `**Deadline tracker**${userMessage ? `: ${userMessage}` : ''}`
+          : userMessage;
     setInput('');
-    setMessages((prev) => [...prev, { role: 'user', content: userMessage }]);
+    setMessages((prev) => [...prev, { role: 'user', content: shown }]);
     setIsLoading(true);
     setError(null);
 
@@ -272,6 +313,7 @@ export default function Home() {
           history: messages.map(({ role, content }) => ({ role, content })), // Only send role and content, not sources
           settings: settings,
           document_ids: scope,
+          mode,
         }),
       });
 
@@ -288,6 +330,7 @@ export default function Home() {
           content: data.answer,
           sources: data.sources,
           weakMatches: data.weak_matches,
+          events: data.events,
         },
       ]);
     } catch (err) {
@@ -958,8 +1001,49 @@ export default function Home() {
                           msg.role === 'user' ? 'text-white' : 'text-slate-700'
                         }`}
                       >
-                        <ReactMarkdown>{msg.content}</ReactMarkdown>
+                        {splitTables(msg.content).map((part, k) =>
+                          part.kind === 'text' ? (
+                            <ReactMarkdown key={k}>{part.text}</ReactMarkdown>
+                          ) : (
+                            <table key={k}>
+                              <thead>
+                                <tr>
+                                  {part.header.map((h, c) => (
+                                    <th key={c}>
+                                      <ReactMarkdown>{h}</ReactMarkdown>
+                                    </th>
+                                  ))}
+                                </tr>
+                              </thead>
+                              <tbody>
+                                {part.rows.map((row, r) => (
+                                  <tr key={r}>
+                                    {row.map((cell, c) => (
+                                      <td key={c}>
+                                        <ReactMarkdown>{cell}</ReactMarkdown>
+                                      </td>
+                                    ))}
+                                  </tr>
+                                ))}
+                              </tbody>
+                            </table>
+                          ),
+                        )}
                       </div>
+                      {msg.events && msg.events.length > 0 && (
+                        <div className="mt-3 flex flex-wrap items-center gap-2">
+                          <button
+                            onClick={() => downloadCalendar(msg.events ?? [])}
+                            className="flex items-center gap-1.5 px-3 py-1.5 text-sm text-white bg-columbia-600 rounded-lg hover:bg-columbia-700 transition-colors"
+                          >
+                            <CalendarPlus className="w-4 h-4" />
+                            Add {msg.events.length} deadline{msg.events.length > 1 ? 's' : ''} to my calendar
+                          </button>
+                          <span className="text-xs text-slate-500">
+                            Reminders a day before and on the day. Undated rows aren&apos;t included.
+                          </span>
+                        </div>
+                      )}
                       {msg.sources && msg.sources.length > 0 && (
                         <div className="mt-4 pt-4 border-t border-slate-200">
                           <button
@@ -1030,6 +1114,31 @@ export default function Home() {
 
           {/* Input */}
           <div className="border-t border-slate-200 bg-white p-4">
+            <div className="max-w-3xl mx-auto flex flex-wrap gap-2 mb-3">
+              <button
+                type="button"
+                onClick={() => runTool('exam_prep')}
+                disabled={isLoading || !documentsLoaded}
+                className="flex items-center gap-1.5 px-3 py-1.5 text-sm text-columbia-700 bg-columbia-50 border border-columbia-200 rounded-full hover:bg-columbia-100 disabled:opacity-50 disabled:cursor-not-allowed transition-colors"
+                title="Type a course, session or topic, then click: key concepts, a practice test and an answer key, cited to your documents"
+              >
+                <GraduationCap className="w-4 h-4" />
+                Exam prep
+              </button>
+              <button
+                type="button"
+                onClick={() => runTool('deadlines')}
+                disabled={isLoading || !documentsLoaded}
+                className="flex items-center gap-1.5 px-3 py-1.5 text-sm text-columbia-700 bg-columbia-50 border border-columbia-200 rounded-full hover:bg-columbia-100 disabled:opacity-50 disabled:cursor-not-allowed transition-colors"
+                title="Every deadline and point value in the ticked documents, as a table. Optionally type a course first."
+              >
+                <CalendarDays className="w-4 h-4" />
+                Deadline tracker
+              </button>
+              <span className="text-xs text-slate-400 self-center">
+                Type a course or topic first to focus the tool
+              </span>
+            </div>
             <form onSubmit={handleSubmit} className="max-w-3xl mx-auto flex gap-3">
               <input
                 type="text"
